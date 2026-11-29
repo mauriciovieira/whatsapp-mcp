@@ -110,7 +110,11 @@ deployments keep working.
 - **edit_message**, **delete_message**: rewrite (text only, within WhatsApp's ~15 min window)
   or delete for everyone a message you sent
 - **download_media**: the file itself (image block or embedded resource) plus metadata; voice
-  notes also carry `transcription`, or `transcription_pending` while whisper is still running
+  notes also carry `transcription`, or `transcription_pending` while whisper is still running.
+  A client that accepts MCP tasks gets a task instead, which waits for the transcript
+
+Clients that support MCP skills also get three guides from the server: `read-chats`, `catch-up`
+and `reply-with-care`.
 
 A client on another machine has no path in the send dirs, and a model cannot type a PDF out as
 base64. With `return_upload_url: true` (and `WHATSAPP_UPLOAD_URL` set) the send tools send

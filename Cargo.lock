@@ -2973,6 +2973,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "env_logger",
+ "futures",
  "log",
  "mime_guess",
  "ogg",

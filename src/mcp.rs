@@ -1,19 +1,22 @@
 //! The MCP tools. Names, parameters and output shapes match the Python server
 //! they replace, so existing clients see no change.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use base64::Engine;
 use rmcp::handler::server::{router::tool::ToolRouter, tool::IntoCallToolResult, wrapper::Parameters};
 use rmcp::model::*;
-use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::embed::Embedder;
 use crate::media::{self, PathMap};
+use crate::skills::{Embedded, Skills};
 use crate::store::{MessageFilter, Store, format_message, format_messages, parse_ts};
+use crate::tasks::{self, Progress, Tasks};
 use crate::transcribe::{Outcome, Transcriber};
 use crate::upload::{Slot, Uploads};
 use crate::wa::Wa;
@@ -73,14 +76,16 @@ impl From<ErrorData> for Fail {
     }
 }
 
+impl Fail {
+    fn into_result(self) -> CallToolResult {
+        let Fail::Tool(message) = self;
+        CallToolResult::error(vec![ContentBlock::text(json!({ "success": false, "message": message }).to_string())])
+    }
+}
+
 impl IntoCallToolResult for Fail {
     fn into_call_tool_result(self) -> Result<CallToolResponse, ErrorData> {
-        match self {
-            Fail::Tool(message) => {
-                let body = json!({ "success": false, "message": message }).to_string();
-                Ok(CallToolResult::error(vec![ContentBlock::text(body)]).into())
-            }
-        }
+        Ok(self.into_result().into())
     }
 }
 
@@ -664,58 +669,77 @@ impl Server {
     }
 
     #[tool(
-        description = "Download media from a WhatsApp message and return its content.\n\nReturns a JSON text block with success status, message, file_path, mime_type and size_bytes (plus transcription, transcription_pending or transcription_error for audio), followed by the file itself: an image block for pictures, an embedded resource (base64 blob) for everything else. Files over the inline limit come back as path only.",
+        description = "Download media from a WhatsApp message and return its content.\n\nReturns a JSON text block with success status, message, file_path, mime_type and size_bytes (plus transcription, transcription_pending or transcription_error for audio), followed by the file itself: an image block for pictures, an embedded resource (base64 blob) for everything else. Files over the inline limit come back as path only. A client that accepts MCP tasks gets a task, which waits for the transcript instead of returning transcription_pending.",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
     )]
-    async fn download_media(&self, Parameters(a): Parameters<DownloadArgs>) -> R {
-        // Normalized like a recipient; status@broadcast and the like are kept as given.
-        let jid = crate::wa::recipient_jid(&a.chat_jid).map(|j| j.to_string()).unwrap_or_else(|_| a.chat_jid.trim().to_string());
-        if !self.ctx.store.allowed(&jid) {
-            return fail(format!("{} is not in the allowed chats", a.chat_jid));
-        }
-        let (_, path) = match self.ctx.wa.download(&a.message_id, &jid).await {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!("download {} failed: {e:#}", a.message_id);
-                return fail(format!("Failed to download media: {e:#}"));
-            }
-        };
-        // The row the transcript belongs to: a LID chat is stored under its phone number.
-        let chat = self.ctx.wa.canonical_jid(&jid).await;
-        let host_path = self.ctx.paths.to_host(&path.to_string_lossy());
-        let mime = media::mime_of(&path);
-        let size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
-        let mut info = json!({
-            "success": true, "message": "Media downloaded successfully",
-            "file_path": host_path, "mime_type": mime, "size_bytes": size,
-        });
-        if mime.starts_with("audio/")
-            && let Some(t) = &self.ctx.transcriber
-        {
-            match t.transcription(&a.message_id, &chat, &path).await {
-                Outcome::Text(text) => info["transcription"] = text.into(),
-                Outcome::Pending => {
-                    info["transcription_pending"] = "Still transcribing; call download_media again in about 30 seconds".into()
-                }
-                Outcome::Error(e) | Outcome::Unreachable(e) => info["transcription_error"] = e.into(),
-            }
-        }
-        if size > self.ctx.max_inline {
-            info["message"] =
-                format!("Media downloaded successfully; over the {}-byte inline limit, so only the path is returned", self.ctx.max_inline)
-                    .into();
-            return text(info.to_string());
-        }
-        let data = tokio::fs::read(&path).await.map_err(anyhow::Error::from)?;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-        // Only the formats clients can render go as an image; svg, heic and the rest as a file.
-        let content = if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/gif" | "image/webp") {
-            ContentBlock::image(b64, mime)
-        } else {
-            ContentBlock::resource(ResourceContents::blob(b64, media::file_uri(&host_path)).with_mime_type(mime))
-        };
-        Ok(CallToolResult::success(vec![ContentBlock::text(info.to_string()), content]))
+    async fn download_media(&self, Parameters(a): Parameters<DownloadArgs>, context: RequestContext<RoleServer>) -> CallToolResponse {
+        // A download can take minutes (a large video, a re-upload from the phone, a long voice note
+        // to transcribe): over the client's timeout, so it runs as a task when the client accepts one.
+        let wait_for_transcript = tasks::client_accepts(&context);
+        let ctx = Arc::clone(&self.ctx);
+        TASKS
+            .maybe_task(&context, move |progress| async move {
+                fetch_media(&ctx, a, wait_for_transcript, progress).await.unwrap_or_else(Fail::into_result)
+            })
+            .await
     }
+}
+
+/// download_media's work: the file, its metadata and, for a voice note, its transcript.
+async fn fetch_media(ctx: &Ctx, a: DownloadArgs, wait_for_transcript: bool, progress: Progress) -> R {
+    // Normalized like a recipient; status@broadcast and the like are kept as given.
+    let jid = crate::wa::recipient_jid(&a.chat_jid).map(|j| j.to_string()).unwrap_or_else(|_| a.chat_jid.trim().to_string());
+    if !ctx.store.allowed(&jid) {
+        return fail(format!("{} is not in the allowed chats", a.chat_jid));
+    }
+    progress.report(0.0, Some(2.0), "downloading the media").await;
+    let (_, path) = match ctx.wa.download(&a.message_id, &jid).await {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!("download {} failed: {e:#}", a.message_id);
+            return fail(format!("Failed to download media: {e:#}"));
+        }
+    };
+    // The row the transcript belongs to: a LID chat is stored under its phone number.
+    let chat = ctx.wa.canonical_jid(&jid).await;
+    let host_path = ctx.paths.to_host(&path.to_string_lossy());
+    let mime = media::mime_of(&path);
+    let size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+    let mut info = json!({
+        "success": true, "message": "Media downloaded successfully",
+        "file_path": host_path, "mime_type": mime, "size_bytes": size,
+    });
+    if mime.starts_with("audio/")
+        && let Some(t) = &ctx.transcriber
+    {
+        progress.report(1.0, Some(2.0), "transcribing the voice note").await;
+        let mut outcome = t.transcription(&a.message_id, &chat, &path).await;
+        // A task has no client timeout to beat: wait the transcription out, a `wait` at a time.
+        while wait_for_transcript && outcome == Outcome::Pending {
+            // WHISPER_WAIT_S may be 0: never spin.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            outcome = t.transcription(&a.message_id, &chat, &path).await;
+        }
+        match outcome {
+            Outcome::Text(text) => info["transcription"] = text.into(),
+            Outcome::Pending => info["transcription_pending"] = "Still transcribing; call download_media again in about 30 seconds".into(),
+            Outcome::Error(e) | Outcome::Unreachable(e) => info["transcription_error"] = e.into(),
+        }
+    }
+    if size > ctx.max_inline {
+        info["message"] =
+            format!("Media downloaded successfully; over the {}-byte inline limit, so only the path is returned", ctx.max_inline).into();
+        return text(info.to_string());
+    }
+    let data = tokio::fs::read(&path).await.map_err(anyhow::Error::from)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+    // Only the formats clients can render go as an image; svg, heic and the rest as a file.
+    let content = if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/gif" | "image/webp") {
+        ContentBlock::image(b64, mime)
+    } else {
+        ContentBlock::resource(ResourceContents::blob(b64, media::file_uri(&host_path)).with_mime_type(mime))
+    };
+    Ok(CallToolResult::success(vec![ContentBlock::text(info.to_string()), content]))
 }
 
 impl Server {
@@ -761,8 +785,27 @@ impl Server {
     }
 }
 
-/// How long a client may cache what changes only with a release: discovery and the tool list.
+/// How long a client may cache what changes only with a release: discovery, the tool list and the skills.
 const STATIC_TTL_MS: u64 = 3_600_000;
+
+/// The how-to guides served as skills, from `src/skills/<name>/SKILL.md`.
+static SKILLS: LazyLock<Skills> = LazyLock::new(|| {
+    macro_rules! skill {
+        ($path:literal) => {
+            Embedded { path: $path, files: &[("SKILL.md", include_bytes!(concat!("skills/", $path, "/SKILL.md")) as &[u8])] }
+        };
+    }
+    Skills::new(&[skill!("catch-up"), skill!("read-chats"), skill!("reply-with-care")])
+        .expect("the built-in skills are valid (a test builds them)")
+});
+
+/// One per process: every session's handler shares it, so a taskId holds across connections.
+static TASKS: LazyLock<Tasks> = LazyLock::new(Tasks::new);
+
+/// Whether the session speaks 2026-07-28, which knows the cache hints.
+fn modern(context: &RequestContext<RoleServer>) -> bool {
+    context.protocol_version().is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str())
+}
 
 /// The key of the confirmation in the MRTR inputRequests.
 const CONFIRM: &str = "confirmar";
@@ -791,10 +834,9 @@ fn confirm_message(name: &str, args: Option<&JsonObject>) -> Option<String> {
 /// A client that cannot ask goes on as before: no form elicitation in this request, or a session
 /// older than 2026-07-28, where input_required would reach it as a protocol error.
 fn confirmation(request: &CallToolRequestParams, context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Option<CallToolResponse> {
-    let modern = context.protocol_version().is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
     // elicitation {} with no mode counts as form (spec compatibility).
     let form = context.client_capabilities().and_then(|c| c.elicitation).is_some_and(|e| e.form.is_some() || e.url.is_none());
-    if !(modern && form) {
+    if !(modern(context) && form) {
         return None;
     }
     let message = confirm_message(&request.name, request.arguments.as_ref())?;
@@ -832,9 +874,8 @@ impl ServerHandler for Server {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         // Peers before 2026-07-28 do not know the hints.
-        let hints = context.protocol_version().is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
         let mut result = ListToolsResult::with_all_items(self.tool_router.list_all());
-        if hints {
+        if modern(&context) {
             result = result.with_ttl_ms(STATIC_TTL_MS).with_cache_scope(CacheScope::Public);
         }
         Ok(result)
@@ -851,8 +892,60 @@ impl ServerHandler for Server {
         self.tool_router.call(rmcp::handler::server::tool::ToolCallContext::new(self, request, context)).await
     }
 
+    /// The skills are built into the binary: the same for every caller.
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, ErrorData> {
+        Ok(SKILLS.list().with_ttl_ms(STATIC_TTL_MS).with_cache_scope(CacheScope::Public))
+    }
+
+    async fn get_skill(&self, request: GetSkillRequestParams, _context: RequestContext<RoleServer>) -> Result<GetSkillResult, ErrorData> {
+        Ok(SKILLS.get(&request.uri)?.with_ttl_ms(STATIC_TTL_MS).with_cache_scope(CacheScope::Public))
+    }
+
+    /// The only resources are the skill files; no account data is served as a resource.
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let mut result = ListResourcesResult::with_all_items(SKILLS.resources());
+        if modern(&context) {
+            result = result.with_ttl_ms(STATIC_TTL_MS).with_cache_scope(CacheScope::Public);
+        }
+        Ok(result)
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let mut result =
+            SKILLS.read(&request.uri).ok_or_else(|| ErrorData::resource_not_found(format!("unknown resource: {}", request.uri), None))?;
+        if modern(&context) {
+            result = result.with_ttl_ms(STATIC_TTL_MS).with_cache_scope(CacheScope::Public);
+        }
+        Ok(result.into())
+    }
+
+    async fn get_task(&self, params: GetTaskParams, _context: RequestContext<RoleServer>) -> Result<GetTaskResult, ErrorData> {
+        TASKS.get(params)
+    }
+
+    async fn update_task(&self, params: UpdateTaskParams, _context: RequestContext<RoleServer>) -> Result<(), ErrorData> {
+        TASKS.update(params)
+    }
+
+    async fn cancel_task(&self, params: CancelTaskParams, _context: RequestContext<RoleServer>) -> Result<(), ErrorData> {
+        TASKS.cancel(params)
+    }
+
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = ServerCapabilities::builder().enable_tools().enable_resources().enable_tasks().enable_skills().build();
+        ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("whatsapp-mcp", env!("CARGO_PKG_VERSION")).with_title("WhatsApp"))
             .with_instructions(
                 "Tools over one personal WhatsApp account and its stored message history. Find a chat with \
@@ -861,7 +954,8 @@ impl ServerHandler for Server {
                  (e.g. 5511999999999@s.whatsapp.net, or ...@g.us for groups); a phone number with country \
                  code also works for recipients. With a whisper server configured, download_media also returns the transcript of a voice note. \
                  Sending tools act as the account owner, so send only what the user asked for; they are \
-                 absent in read-only mode, and an allowlist may limit which chats any tool can see.",
+                 absent in read-only mode, and an allowlist may limit which chats any tool can see. \
+                 Guides for reading chats, catching up and replying are the skill:// resources.",
             )
     }
 }
@@ -916,6 +1010,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_skills_build_and_name_only_real_tools_and_parameters() {
+        // A skill that drifts from the tools teaches the model calls that fail: every `word` in code
+        // style must be a tool, a parameter or a parameter value, or a result field.
+        fn strings(v: &serde_json::Value, out: &mut std::collections::HashSet<String>) {
+            match v {
+                serde_json::Value::String(s) => drop(out.insert(s.clone())),
+                serde_json::Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+                serde_json::Value::Object(o) => o.iter().for_each(|(k, x)| {
+                    out.insert(k.clone());
+                    strings(x, out)
+                }),
+                _ => {}
+            }
+        }
+        let mut known: std::collections::HashSet<String> = ["transcription", "transcription_pending"].map(String::from).into();
+        for t in Server::tool_router().list_all() {
+            known.insert(t.name.to_string());
+            strings(&serde_json::Value::Object((*t.input_schema).clone()), &mut known);
+        }
+        let mut unknown = vec![];
+        for s in &SKILLS.list().skills {
+            let read = serde_json::to_value(SKILLS.read(&s.uri).unwrap()).unwrap();
+            let text = read["contents"][0]["text"].as_str().unwrap().to_string();
+            for code in text.split('`').skip(1).step_by(2) {
+                let word = !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                if word && !known.contains(code) {
+                    unknown.push(format!("{}: {code}", s.name()));
+                }
+            }
+        }
+        assert_eq!(unknown, Vec::<String>::new());
+    }
+
     const CONFIRMED: [&str; 5] = ["send_message", "send_file", "send_audio_message", "edit_message", "delete_message"];
 
     /// The server as main serves it, on a free port, with a real rmcp client on the other end.
@@ -939,12 +1067,17 @@ mod tests {
             answer: Option<ElicitationAction>,
             asked: Arc<AtomicUsize>,
             seen: Arc<std::sync::Mutex<String>>,
+            /// Declares the tasks extension.
+            tasks: bool,
         }
 
         impl rmcp::ClientHandler for User {
             fn get_info(&self) -> ClientConfig {
                 // What the gateway forwards: the form mode, spelled out.
-                let caps = if self.answer.is_some() { json!({"elicitation": {"form": {}}}) } else { json!({}) };
+                let mut caps = if self.answer.is_some() { json!({"elicitation": {"form": {}}}) } else { json!({}) };
+                if self.tasks {
+                    caps["extensions"] = json!({"io.modelcontextprotocol/tasks": {}});
+                }
                 ClientConfig::new(serde_json::from_value(caps).unwrap(), Implementation::new("teste", "1"))
             }
 
@@ -962,7 +1095,7 @@ mod tests {
         }
 
         fn user(answer: Option<ElicitationAction>) -> User {
-            User { answer, asked: Arc::new(AtomicUsize::new(0)), seen: Default::default() }
+            User { answer, asked: Arc::new(AtomicUsize::new(0)), seen: Default::default(), tasks: false }
         }
 
         async fn serve() -> (tempfile::TempDir, String) {
@@ -1046,6 +1179,62 @@ mod tests {
                 assert!(is_error && body.contains(REACHED), "{body}");
                 assert_eq!(u.asked.load(Ordering::SeqCst), 0);
             }
+        }
+
+        #[tokio::test]
+        async fn skills_are_served_with_their_digests() {
+            let (_dir, url) = serve().await;
+            let client = connect(&url, &user(None), true).await;
+            let caps = &client.peer_info().unwrap().capabilities;
+            assert!(caps.supports_skills() && caps.supports_tasks() && caps.resources.is_some());
+            let skills = client.list_skills(None).await.unwrap();
+            assert_eq!((skills.ttl_ms, skills.cache_scope), (Some(STATIC_TTL_MS), Some(CacheScope::Public)));
+            assert_eq!(skills.skills.iter().map(|s| s.name()).collect::<Vec<_>>(), ["catch-up", "read-chats", "reply-with-care"]);
+            for s in &skills.skills {
+                let SkillResources::Files(files) = &s.resources else { panic!("{} lists no files", s.uri) };
+                for f in files {
+                    let read = client.read_resource(ReadResourceRequestParams::new(&f.uri)).await.unwrap();
+                    assert_eq!((read.ttl_ms, read.cache_scope), (Some(STATIC_TTL_MS), Some(CacheScope::Public)));
+                    let ResourceContents::TextResourceContents { text, .. } = &read.contents[0] else { panic!("{} is not text", f.uri) };
+                    f.verify(text.as_bytes()).unwrap();
+                }
+                assert_eq!(client.get_skill(GetSkillRequestParams::new(&s.uri)).await.unwrap().skill.uri, s.uri);
+            }
+            let listed = client.list_resources(None).await.unwrap();
+            let listed: Vec<&str> = listed.resources.iter().map(|r| r.uri.as_str()).collect();
+            assert_eq!(listed, skills.skills.iter().map(|s| s.uri.as_str()).collect::<Vec<_>>());
+            assert!(client.get_skill(GetSkillRequestParams::new("skill://nothing/SKILL.md")).await.is_err());
+            assert!(client.read_resource(ReadResourceRequestParams::new("file:///etc/passwd")).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn download_media_is_a_task_only_for_a_client_that_accepts_one() {
+            let (_dir, url) = serve().await;
+            let args = json!({"message_id": "M1", "chat_jid": "5511900000001@s.whatsapp.net"});
+            // Without the extension: the same synchronous call as before (the message is not stored here).
+            let plain = connect(&url, &user(None), true).await;
+            let (is_error, body) = call(&plain, "download_media", args.clone()).await;
+            assert!(is_error && body.contains("Failed to download media"), "{body}");
+
+            let u = User { tasks: true, ..user(None) };
+            let client = connect(&url, &u, true).await;
+            let request = CallToolRequestParams::new("download_media").with_arguments(args.as_object().unwrap().clone());
+            let CallToolResponse::Task(t) = client.call_tool_once(request).await.unwrap() else { panic!("expected a task") };
+            assert_eq!((t.task.ttl_ms, t.task.poll_interval_ms), (Some(tasks::TTL_MS), Some(tasks::POLL_MS)));
+            let mut done = Value::Null;
+            for _ in 0..200 {
+                done = serde_json::to_value(client.get_task(GetTaskParams::new(&t.task.task_id)).await.unwrap()).unwrap();
+                if done["status"] != "working" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // A failed download is a completed task whose result is the tool error.
+            assert_eq!(done["status"], "completed", "{done}");
+            assert_eq!(done["result"]["isError"], true, "{done}");
+            assert!(done["result"]["content"][0]["text"].as_str().is_some_and(|t| t.contains("Failed to download media")), "{done}");
+            let e = client.get_task(GetTaskParams::new("no-such-task")).await.unwrap_err().to_string();
+            assert!(e.contains("-32602") || e.contains("nknown task"), "{e}");
         }
 
         #[tokio::test]

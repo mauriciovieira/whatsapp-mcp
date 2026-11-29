@@ -14,6 +14,14 @@ and versions follow [Semantic Versioning](https://semver.org).
   `openWorldHint`); before, none did, so every tool read as destructive.
 - `server/discover` and `tools/list` say they may be cached for an hour by anyone (`ttlMs`, `cacheScope: public`);
   the server's title is `WhatsApp`.
+- MCP skills (`io.modelcontextprotocol/skills`): three guides built into the binary and served as
+  `skill://` resources: `read-chats` (find a chat and read it), `catch-up` (summarize a period) and
+  `reply-with-care` (send, react, edit or delete only when asked, to the right chat). Listed in
+  `skills/list` and `resources/list`, public for an hour.
+- MCP tasks (`io.modelcontextprotocol/tasks`): `download_media` runs as a task for a client that
+  declares the extension, and then waits for a voice note's transcript instead of returning
+  `transcription_pending`. Results stay for 90 minutes; at most 8 tasks run at once. Other clients
+  get the same synchronous call as before.
 
 ### Changed
 - Bad arguments (a malformed recipient or date, a file name without an extension) are a tool error

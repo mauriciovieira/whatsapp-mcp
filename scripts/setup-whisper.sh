@@ -73,7 +73,7 @@ trap 'rm -rf "$tmp"' EXIT
 # Same request whatsapp-mcp sends (src/transcribe.rs): a wav file, JSON back, no language.
 if say -v Luciana -o "$tmp/test.wav" --file-format=WAVE --data-format=LEI16@16000 \
   "Olá, este é um teste de transcrição de áudio do WhatsApp."; then
-  curl -sf "$url/inference" -F "file=@$tmp/test.wav" -F response_format=json
+  curl -fsS "$url/inference" -F "file=@$tmp/test.wav" -F response_format=json
   echo
 else
   echo "skipped: needs the macOS voice Luciana (System Settings > Accessibility > Spoken Content)"

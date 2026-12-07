@@ -88,6 +88,25 @@ Clients that only speak stdio can go through [`mcp-remote`](https://www.npmjs.co
 The default store path keeps the layout of the lharries/whatsapp-mcp Go bridge, so existing
 deployments keep working.
 
+### Voice-note transcription (macOS)
+
+[`scripts/setup-whisper.sh`](scripts/setup-whisper.sh) installs whisper.cpp from Homebrew,
+downloads `ggml-large-v3-turbo.bin` (about 1.6 GB, pinned to a Hugging Face commit and checked by
+sha256) and starts `whisper-server` in Portuguese on `127.0.0.1:8081`, then transcribes a short
+test clip. It is safe to rerun: it skips what is already in place, so run it again after a reboot.
+
+```sh
+scripts/setup-whisper.sh
+WHISPER_URL=http://127.0.0.1:8081 ./target/release/whatsapp-mcp
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WHISPER_MODEL_DIR` | `~/models` | Where the model is stored |
+| `WHISPER_HOST` / `WHISPER_PORT` | `127.0.0.1` / `8081` | Listener (`8080` is the REST API) |
+| `WHISPER_LANGUAGE` | `pt` | Spoken language; whatsapp-mcp sends none, and whisper-server defaults to `en` |
+| `WHISPER_LOG` | `~/Library/Logs/whisper-server.log` | Server log |
+
 ## MCP tools
 
 - **search_contacts**: contacts by name or phone number
